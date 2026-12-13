@@ -1,0 +1,9 @@
+*.exe
+*.zip
+*.tmp
+*.log
+*.png
+*.dat
+/data/
+/dist/
+*.user
