@@ -4,6 +4,7 @@ using System.Diagnostics;
 using Microsoft.Win32;
 using System.IO;
 using System.Linq;
+using System.Net.NetworkInformation;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -73,7 +74,8 @@ namespace SplitWifi {
     DispatcherTimer timer=new DispatcherTimer();
     EventWaitHandle show;
     bool closeNow,doing,reading,stopping,suppress,enabled,initial=true;
-    int edits,applied;
+    int edits,applied,addressChanged;
+    int displayedLogVersion=-1;
     bool preview;
     DateTime noticeUntil=DateTime.MinValue;
     string startupError="";
@@ -95,7 +97,7 @@ namespace SplitWifi {
       w.Height=Math.Min(w.Height,SystemParameters.WorkArea.Height-8);w.Width=Math.Min(w.Width,SystemParameters.WorkArea.Width-8);
       var icon=Drawing.Icon.ExtractAssociatedIcon(Shell.Exe);
       if(icon!=null)using(icon){w.Icon=Imaging.CreateBitmapSourceFromHIcon(icon.Handle,Int32Rect.Empty,BitmapSizeOptions.FromEmptyOptions());E<Image>("Logo").Source=w.Icon;}
-      foreach(string tab in new[]{"Rules","Lines","Live","Settings"}){
+      foreach(string tab in new[]{"Rules","Lines","Live","Logs","Settings"}){
         string current=tab;
         E<RadioButton>(tab+"Tab").Checked+=delegate{Page(current);};
       }
@@ -108,6 +110,9 @@ namespace SplitWifi {
       B("Add").Click+=delegate{AddApp();};
       B("AddLine").Click+=delegate{EditLine(null);};
       B("ImportOld").Click+=delegate{Import();};
+      B("RefreshLogs").Click+=delegate{ReloadLogs(true);};
+      B("CopyLogs").Click+=delegate{CopyLogs();};
+      B("OpenLogs").Click+=delegate{OpenLogs();};
       X("Find").TextChanged+=delegate{Filter();};
       C("Mode").ItemsSource=new[]{"系统代理","增强模式 · TUN"};
       C("Mode").SelectionChanged+=delegate{T("ModeHint").Text=C("Mode").SelectedIndex==1?
@@ -138,6 +143,8 @@ namespace SplitWifi {
       sc.LayoutUpdated+=delegate{if(sc.IsVisible)AlignColumns(name,targets);};
     }
     public void Start(bool hidden){
+      RouterLog.Write(false,"程序","多线路分流 v"+Assembly.GetExecutingAssembly().GetName().Version.ToString(3)+" 已启动。");
+      if(startupError!="")RouterLog.Write(true,"设置",startupError);
       show=new EventWaitHandle(false,EventResetMode.AutoReset,@"Local\MultiNetworkRouter_Show_62A911");
       tray=new Forms.NotifyIcon{Text="多线路分流 · 未启用",Icon=Drawing.Icon.ExtractAssociatedIcon(Shell.Exe),Visible=true};
       tray.DoubleClick+=delegate{Reveal();};
@@ -155,19 +162,32 @@ namespace SplitWifi {
         if(!hintShown){hintShown=true;tray.ShowBalloonTip(2400,"多线路分流","已最小化到托盘。双击可以打开，右键可退出并还原。",Forms.ToolTipIcon.Info);}
       };
       Application.Current.SessionEnding+=delegate{closeNow=true;try{session.Stop();}catch{}if(tray!=null)tray.Dispose();};
-      Application.Current.Exit+=delegate{try{session.Stop();}catch{}if(tray!=null)tray.Dispose();};
+      NetworkChange.NetworkAddressChanged+=AddressChanged;
+      NetworkChange.NetworkAvailabilityChanged+=AddressChanged;
+      Application.Current.Exit+=delegate{
+        NetworkChange.NetworkAddressChanged-=AddressChanged;
+        NetworkChange.NetworkAvailabilityChanged-=AddressChanged;
+        try{session.Stop();}catch{}if(tray!=null)tray.Dispose();
+        RouterLog.Write(false,"程序","已退出。");
+      };
       timer.Interval=TimeSpan.FromSeconds(2);
-      timer.Tick+=delegate{if(show.WaitOne(0))Reveal();Refresh(false);};
+      timer.Tick+=delegate{
+        if(show.WaitOne(0))Reveal();
+        Refresh(false);
+        if(w.IsVisible && E<RadioButton>("LogsTab").IsChecked==true)ReloadLogs(false);
+      };
       if(!hidden)w.Show();
       if(startupError!="")MessageBox.Show(w,startupError,"多线路分流");
       initial=false;
       timer.Start();w.Dispatcher.BeginInvoke(new Action(()=>Refresh(false)));
     }
+    void AddressChanged(object sender,EventArgs args){ Interlocked.Exchange(ref addressChanged,1); }
     bool hintShown=false;
     void Reveal(){w.Show();if(w.WindowState==WindowState.Minimized)w.WindowState=WindowState.Normal;w.Activate();}
     void Page(string name){
-      foreach(var s in new[]{"Rules","Lines","Live","Settings"})E<FrameworkElement>(s+"Page").Visibility=s==name?Visibility.Visible:Visibility.Collapsed;
+      foreach(var s in new[]{"Rules","Lines","Live","Logs","Settings"})E<FrameworkElement>(s+"Page").Visibility=s==name?Visibility.Visible:Visibility.Collapsed;
       if(name=="Live"&&!preview)Refresh(false);
+      if(name=="Logs")ReloadLogs(true);
       if(name=="Settings"&&!doing)LoadSettings();
     }
 
@@ -216,7 +236,7 @@ namespace SplitWifi {
     void Notice(string text,bool warn){
       T("Info").Text=text;T("Info").ToolTip=text;T("Info").Foreground=warn?Amber:Mint;noticeUntil=DateTime.Now.AddSeconds(warn?18:6);
     }
-    void Error(string msg){Notice(msg,true);if(w.IsVisible)MessageBox.Show(w,msg,"多线路分流",MessageBoxButton.OK,MessageBoxImage.Warning);
+    void Error(string msg){RouterLog.Write(true,"程序",msg);Notice(msg,true);if(w.IsVisible)MessageBox.Show(w,msg,"多线路分流",MessageBoxButton.OK,MessageBoxImage.Warning);
       else if(tray!=null)tray.ShowBalloonTip(3000,"多线路分流",msg,Forms.ToolTipIcon.Warning);}
     void Paint(Links snapshot) {
       links=snapshot;
@@ -233,7 +253,9 @@ namespace SplitWifi {
       reading=true;Status();
       int version=edits;
       try{
-        var prefs=p.Copy();var snapshot=await Task.Run(()=>monitor.Check(prefs,force));
+        if(force)RouterLog.Write(false,"检测","已手动请求检测网卡和热点代理。");
+        bool changed=Interlocked.Exchange(ref addressChanged,0)!=0;
+        var prefs=p.Copy();var snapshot=await Task.Run(()=>monitor.Check(prefs,force,changed));
         if(version!=edits||stopping)return;
         bool changes=version!=applied;
         if(enabled){
@@ -257,6 +279,7 @@ namespace SplitWifi {
         }
       }catch(Exception e){
         string msg=e.Message;
+        RouterLog.Write(true,"检测",msg);
         if(enabled){
           try{bool reset=session.Stop();if(reset)msg+=" 已还原原代理。";}catch(Exception er){msg+=" "+er.Message;}
           enabled=false;ShowPlans();PaintLive(new List<Flow>());
@@ -338,6 +361,7 @@ namespace SplitWifi {
     Dictionary<string,Border> appRows=new Dictionary<string,Border>();
     Dictionary<string,TextBlock> lineStates=new Dictionary<string,TextBlock>();
     Dictionary<string,TextBlock> lineNames=new Dictionary<string,TextBlock>();
+    Dictionary<string,TextBlock> lineAddresses=new Dictionary<string,TextBlock>();
     TextBlock noResult;
     Button Compact(string content,string tooltip,double width,bool glyph){
       var btn=new Button{Content=content,ToolTip=tooltip,Width=width,Padding=new Thickness(0),Height=30,Style=(Style)w.FindResource("Quiet"),Foreground=Muted};
@@ -468,7 +492,7 @@ namespace SplitWifi {
     void BuildLines(){
       SetHeader(E<Grid>("LineHead"),new[]{"序","线路","网卡 / 网络","状态","下载 / 上传 Mbps"},lineWidths);
       var rows=E<StackPanel>("LineRows");rows.Children.Clear();
-      lineStates.Clear();lineNames.Clear();
+      lineStates.Clear();lineNames.Clear();lineAddresses.Clear();
       T("NoLines").Visibility=p.Lines.Count==0?Visibility.Visible:Visibility.Collapsed;
       for(int i=0;i<p.Lines.Count;i++){
         var line=p.Lines[i];int index=i;
@@ -479,7 +503,16 @@ namespace SplitWifi {
         name.Children.Add(new TextBlock{Text=line.Hotspot?"热点 HTTP 代理":"直连",FontSize=12,Foreground=Muted,Margin=new Thickness(0,3,0,0)});
         At(row,1,name);
         var adapter=Cell(line.Alias,Muted,13);lineNames[line.Id]=adapter;At(row,2,adapter);
-        var state=Cell("检测中",Muted,13);lineStates[line.Id]=state;At(row,3,state);
+        var statusPanel=new StackPanel{VerticalAlignment=VerticalAlignment.Center};
+        var state=Cell("检测中",Muted,13);lineStates[line.Id]=state;statusPanel.Children.Add(state);
+        if(line.Hotspot){
+          var address=Cell("",Muted,12);
+          address.Margin=new Thickness(12,3,6,0);
+          address.Visibility=Visibility.Collapsed;
+          statusPanel.Children.Add(address);
+          lineAddresses[line.Id]=address;
+        }
+        At(row,3,statusPanel);
         var rate=Cell(line.Limit.Text,White,13);
         rate.ToolTip="下载 / 上传（Mbps）。点击编辑修改。";At(row,4,rate);
         var actions=new StackPanel{Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Right,VerticalAlignment=VerticalAlignment.Center};
@@ -507,7 +540,14 @@ namespace SplitWifi {
         Link state=links.For(l);
         var status=lineStates[l.Id];status.Text=state.Message;status.Foreground=state.Ready?Mint:Muted;
         status.ToolTip=state.Message+(state.Nic.IP==""?"":" · 本机 "+state.Nic.IP)+
-          (state.Nic.Gateway==""?"":" · 网关 "+state.Nic.Gateway+(l.Hotspot?":"+l.Port:""));
+          (state.Nic.Gateway==""?"":" · 网关 "+state.Nic.Gateway)+(state.Detail==""?"":" · "+state.Detail);
+        if(l.Hotspot){
+          var address=lineAddresses[l.Id];
+          var proxy=state.DisplayProxy;
+          address.Visibility=proxy==null?Visibility.Collapsed:Visibility.Visible;
+          address.Text=proxy==null?"":proxy.Address+":"+l.Port;
+          address.ToolTip=proxy==null?null:address.Text+" · "+proxy.Source+" · "+state.Message;
+        }
         var adapter=lineNames[l.Id];
         string alias=state.Nic.Alias==""?l.Alias:state.Nic.Alias;
         string profile=state.Nic.Profile==""?l.Profile:state.Nic.Profile;
@@ -563,6 +603,35 @@ namespace SplitWifi {
         panel.Children.Add(new Border{Child=row,BorderBrush=RuleLine,BorderThickness=new Thickness(0,0,0,1)});
       }
     }
+    void ReloadLogs(bool force){
+      var box=X("LogText");
+      int version=RouterLog.Version;
+      if(!force && (version==displayedLogVersion || box.SelectionLength>0))return;
+      bool follow=force || box.VerticalOffset>=box.ExtentHeight-box.ViewportHeight-12;
+      double offset=box.VerticalOffset;
+      string text=RouterLog.Recent(300);
+      box.Text=text;
+      if(follow)box.ScrollToEnd();else box.ScrollToVerticalOffset(offset);
+      var empty=T("NoLogs");
+      empty.Visibility=text.Length==0?Visibility.Visible:Visibility.Collapsed;
+      empty.Text=RouterLog.Problem!=""?RouterLog.Problem:"暂无记录。连接热点或点击「检测线路」后，可在这里查看结果。";
+      B("CopyLogs").IsEnabled=text.Length>0;
+      displayedLogVersion=version;
+    }
+    void CopyLogs(){
+      try{
+        var text=X("LogText").Text;
+        if(text.Length==0)return;
+        Clipboard.SetText(text);
+        Notice("已复制最近的诊断日志。",false);
+      }catch(Exception e){Error("无法复制日志。"+e.Message);}
+    }
+    void OpenLogs(){
+      try{
+        IO.Directory.CreateDirectory(RouterLog.DirectoryPath);
+        using(Process.Start(new ProcessStartInfo(RouterLog.DirectoryPath){UseShellExecute=true})){}
+      }catch(Exception e){Error("无法打开日志文件夹。"+e.Message);}
+    }
     public void Captures(){
       var snapshot=monitor.Check(p,true);Paint(snapshot);noticeUntil=DateTime.MinValue;Status();
       var canvas=E<Grid>("Canvas");
@@ -577,6 +646,7 @@ namespace SplitWifi {
       };
       snap("rules",1084,731);
       E<RadioButton>("LinesTab").IsChecked=true;snap("lines",1084,731);snap("compact",849,520);
+      E<RadioButton>("LogsTab").IsChecked=true;snap("logs",1084,731);
       E<RadioButton>("SettingsTab").IsChecked=true;snap("settings",1084,731);
     }
   }

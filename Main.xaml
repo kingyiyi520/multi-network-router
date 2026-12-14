@@ -104,6 +104,7 @@
    <RadioButton x:Name="RulesTab" GroupName="Pages" Style="{StaticResource Nav}" Content="应用规则" IsChecked="True"/>
    <RadioButton x:Name="LinesTab" GroupName="Pages" Style="{StaticResource Nav}" Content="线路"/>
    <RadioButton x:Name="LiveTab" GroupName="Pages" Style="{StaticResource Nav}" Content="实时连接"/>
+   <RadioButton x:Name="LogsTab" GroupName="Pages" Style="{StaticResource Nav}" Content="日志"/>
    <RadioButton x:Name="SettingsTab" GroupName="Pages" Style="{StaticResource Nav}" Content="设置"/>
    <Button x:Name="Power" DockPanel.Dock="Right" Style="{StaticResource Action}" Height="36" MinWidth="120">
      <StackPanel Orientation="Horizontal"><TextBlock Text="&#xE7E8;" FontSize="15" Style="{StaticResource Sym}" Margin="0,0,9,0"/><TextBlock x:Name="PowerText" Text="启用分流"/></StackPanel>
@@ -176,6 +177,25 @@
   <TextBlock Name="NoLines" Grid.Row="2" HorizontalAlignment="Center" Text="添加有线宽带、WiFi 或手机热点作为第一条线路。" Style="{StaticResource Note}"/>
   <TextBlock Grid.Row="3" Text="按顺序选择时，优先使用列表中靠前的可用线路。点击上下箭头调整顺序。" Style="{StaticResource Note}"/>
  </Grid>
+ <Grid Name="LogsPage" Grid.Row="2" Margin="26,0" Visibility="Collapsed">
+  <Grid.RowDefinitions><RowDefinition Height="68"/><RowDefinition Height="*"/><RowDefinition Height="48"/></Grid.RowDefinitions>
+  <DockPanel LastChildFill="False">
+    <TextBlock Text="诊断日志" Style="{StaticResource H2}"/>
+    <Button Name="CopyLogs" DockPanel.Dock="Right" Content="复制日志" Style="{StaticResource Action}"/>
+    <Button Name="OpenLogs" DockPanel.Dock="Right" Content="打开文件夹" Margin="0,0,9,0"/>
+    <Button Name="RefreshLogs" DockPanel.Dock="Right" Content="刷新" Margin="0,0,9,0"/>
+  </DockPanel>
+  <Border Grid.Row="1" Background="#20242C" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="8" ClipToBounds="True">
+    <Grid>
+      <TextBox Name="LogText" Style="{x:Null}" IsReadOnly="True" AcceptsReturn="True" TextWrapping="Wrap"
+        VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+        FontFamily="Consolas, Microsoft YaHei UI" FontSize="13" Foreground="{StaticResource Text}"
+        Background="Transparent" BorderThickness="0" Padding="12,10" AutomationProperties.Name="最近诊断日志"/>
+      <TextBlock Name="NoLogs" Style="{StaticResource Note}" HorizontalAlignment="Center" IsHitTestVisible="False"/>
+    </Grid>
+  </Border>
+  <TextBlock Grid.Row="2" Text="显示最近 300 条。本地日志自动轮换，包含网络名称和局域网地址。" Style="{StaticResource Note}"/>
+ </Grid>
  <ScrollViewer Name="SettingsPage" Grid.Row="2" Visibility="Collapsed" Margin="26,20,20,0" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
   <StackPanel Margin="0,0,10,10">
    <DockPanel LastChildFill="False"><TextBlock Text="设置" Style="{StaticResource H2}"/>
@@ -195,7 +215,7 @@
     <Button Name="ImportOld" Content="导入旧版规则" Margin="0,0,10,0"/>
     <Button Name="Restore" Content="还原上次代理" Margin="0,0,10,0"/>
     <Button Name="Quit" Content="退出程序"/>
-    <TextBlock DockPanel.Dock="Right" Text="v2.0.0 · Mihomo 1.19.34" Style="{StaticResource Note}"/>
+    <TextBlock DockPanel.Dock="Right" Text="v2.0.1 · Mihomo 1.19.34" Style="{StaticResource Note}"/>
    </DockPanel>
   </StackPanel>
  </ScrollViewer>

@@ -1,23 +1,15 @@
 using System;
-using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Globalization;
-using System.Runtime.InteropServices;
 using System.Management;
 using System.Net;
 using System.Net.NetworkInformation;
-using System.Net.Security;
 using System.Net.Sockets;
-using System.Security.Authentication;
 using System.Text;
 using System.Web.Script.Serialization;
-using System.Diagnostics;
 using System.Security.Cryptography;
-using System.Threading;
-using System.Threading.Tasks;
-using Dict = System.Collections.Generic.Dictionary<string,object>;
 
 namespace SplitWifi {
   public static class Store {
@@ -186,14 +178,26 @@ namespace SplitWifi {
   public sealed class Nic {
     public string Alias="", IP="", Gateway="", Profile="", Reason="未连接";
     public int Index;
-    public bool MultipleGateways;
-    public string Key {get{return Alias+"|"+Profile+"|"+IP+"|"+Gateway+"|"+Index;}}
+    public List<HotspotAddress> HotspotAddresses=new List<HotspotAddress>();
+    public string Key {
+      get {
+        return Alias+"|"+Profile+"|"+IP+"|"+Gateway+"|"+Index+"|"+
+          String.Join(",",HotspotAddresses.Select(a=>a.LocalAddress+">"+a.Address));
+      }
+    }
   }
   public sealed class Link {
     public Nic Nic=new Nic();
     public bool Ready;
     public string Message="等待检测";
-    public string Fingerprint {get{return Nic.Key+"|"+Ready;}}
+    public HotspotAddress VerifiedProxy;
+    public string Detail="";
+    public HotspotAddress DisplayProxy { get { return VerifiedProxy??Nic.HotspotAddresses.FirstOrDefault(); } }
+    public string Fingerprint {
+      get {
+        return Nic.Key+"|"+Ready+"|"+(VerifiedProxy==null?"":VerifiedProxy.LocalAddress+">"+VerifiedProxy.Address);
+      }
+    }
   }
   public sealed class Links {
     public readonly Dictionary<string,Link> All=new Dictionary<string,Link>(StringComparer.Ordinal);
@@ -202,7 +206,7 @@ namespace SplitWifi {
     public Link For(Line line) {Link link;return All.TryGetValue(line.Id,out link)?link:new Link();}
     public bool Ready(Line line) {return For(line).Ready;}
   }
-  public static class Net {
+  public static partial class Net {
     public static IEnumerable<NetworkInterface> Adapters() {
       var all=NetworkInterface.GetAllNetworkInterfaces().Where(IsAccessAdapter).ToArray();
       var physical=new HashSet<Guid>();
@@ -227,25 +231,18 @@ namespace SplitWifi {
         t==NetworkInterfaceType.GigabitEthernet||t==NetworkInterfaceType.FastEthernetFx||t==NetworkInterfaceType.FastEthernetT||
         t==NetworkInterfaceType.Ppp||t==NetworkInterfaceType.Wwanpp||t==NetworkInterfaceType.Wwanpp2);
     }
-    [DllImport("iphlpapi.dll")]static extern int GetIpForwardTable(IntPtr table,ref int size,bool order);
-    static HashSet<int> DefaultRoutes(){
-      var result=new HashSet<int>();int size=0;
-      GetIpForwardTable(IntPtr.Zero,ref size,false);
-      if(size<4)return result;
-      IntPtr data=Marshal.AllocHGlobal(size);
-      try{
-        if(GetIpForwardTable(data,ref size,false)!=0)return result;
-        int rows=Math.Min(Marshal.ReadInt32(data),(size-4)/56);
-        for(int i=0;i<rows;i++){
-          IntPtr row=IntPtr.Add(data,4+56*i);
-          if(Marshal.ReadInt32(row,0)==0&&Marshal.ReadInt32(row,4)==0)
-            result.Add(Marshal.ReadInt32(row,16));
-        }
-      }finally{Marshal.FreeHGlobal(data);}
-      return result;
+    static ActiveWifi Wifi(NetworkInterface adapter,Dictionary<Guid,ActiveWifi> networks) {
+      Guid guid;
+      ActiveWifi wifi;
+      return adapter!=null && Guid.TryParse(adapter.Id,out guid) && networks.TryGetValue(guid,out wifi)?wifi:null;
     }
-    static Nic ReadOne(Line line,NetworkInterface[] all,Dictionary<int,string> profiles,HashSet<int> defaults) {
-      var n=line.AdapterId.Length!=0?all.FirstOrDefault(a=>String.Equals(a.Id,line.AdapterId,StringComparison.OrdinalIgnoreCase)):all.FirstOrDefault(a=>a.Name==line.Alias);
+    static NetworkInterface AdapterFor(Line line,NetworkInterface[] adapters) {
+      return line.AdapterId.Length!=0?
+        adapters.FirstOrDefault(a=>String.Equals(a.Id,line.AdapterId,StringComparison.OrdinalIgnoreCase)):
+        adapters.FirstOrDefault(a=>a.Name==line.Alias);
+    }
+    static Nic ReadOne(Line line,NetworkInterface n,Dictionary<int,string> profiles,
+        Dictionary<Guid,ActiveWifi> activeWifi,List<DefaultRoute> defaults) {
       var info=new Nic{Alias=n==null?line.Alias:n.Name};
       if(n==null){info.Reason="找不到网卡";return info;}
       if(n.OperationalStatus!=OperationalStatus.Up)return info;
@@ -254,41 +251,37 @@ namespace SplitWifi {
         var v4=p.GetIPv4Properties();
         if(v4==null){info.Reason="无 IPv4";return info;}
         info.Index=v4.Index;
-        string profile;
-        if(profiles.TryGetValue(v4.Index,out profile))info.Profile=profile;
-        if(line.Profile!=""&&!String.Equals(line.Profile,info.Profile,StringComparison.Ordinal)){
+        string windowsName;
+        profiles.TryGetValue(v4.Index,out windowsName);
+        var wifi=Wifi(n,activeWifi);
+        info.Profile=wifi==null?(windowsName??""):wifi.Ssid;
+        if(line.Profile!=""&&!(wifi==null?line.Profile==info.Profile:wifi.Matches(line.Profile,windowsName))){
           info.Reason=info.Profile==""?"无法确认网络名称":"网络名称不匹配";return info;
         }
         var gateways=p.GatewayAddresses.Select(v=>v.Address).Where(a=>a.AddressFamily==AddressFamily.InterNetwork&&!a.Equals(IPAddress.Any)).Distinct().ToList();
-        info.MultipleGateways=gateways.Count>1;
-        var gateway=gateways.FirstOrDefault();
+        var routes=defaults.Where(r=>r.InterfaceIndex==v4.Index).OrderBy(r=>r.Metric).ToList();
+        var gateway=routes.Select(r=>r.Gateway).FirstOrDefault(g=>!g.Equals(IPAddress.Any))??gateways.FirstOrDefault();
         info.Gateway=gateway==null?"":gateway.ToString();
-        if(line.Hotspot&&(gateway==null||info.MultipleGateways)){
-          info.Reason=info.MultipleGateways?"有多个 IPv4 网关":"等待 IPv4 网关";return info;
-        }
-        if(gateway==null&&!defaults.Contains(v4.Index)&&n.NetworkInterfaceType!=NetworkInterfaceType.Ppp){
+        if(!line.Hotspot&&gateway==null&&routes.Count==0&&n.NetworkInterfaceType!=NetworkInterfaceType.Ppp){
           info.Reason="等待 IPv4 网关";return info;
         }
-        var candidates=p.UnicastAddresses.Where(a=>a.Address.AddressFamily==AddressFamily.InterNetwork &&
-          !a.Address.ToString().StartsWith("169.254.") && a.DuplicateAddressDetectionState==DuplicateAddressDetectionState.Preferred).ToList();
-        var address=candidates.FirstOrDefault(a=>gateway!=null&&SameNetwork(a.Address,gateway,a.IPv4Mask))??candidates.FirstOrDefault();
+        var local=p.UnicastAddresses.Where(a=>a.Address.AddressFamily==AddressFamily.InterNetwork &&
+          !a.Address.Equals(IPAddress.Any) && !IPAddress.IsLoopback(a.Address) &&
+          !a.Address.ToString().StartsWith("169.254.") && a.DuplicateAddressDetectionState==DuplicateAddressDetectionState.Preferred)
+          .Select(a=>new LocalIpv4(a.Address,a.IPv4Mask)).ToList();
+        var address=local.FirstOrDefault(a=>NetworkDiscovery.OnSubnet(a.Address,gateway,a.Mask))??local.FirstOrDefault();
         if(address==null){info.Reason="等待 IPv4 地址";return info;}
         info.IP=address.Address.ToString();
-        if(line.Hotspot&&!IsPrivate(gateway)){info.Reason="热点网关非内网地址";return info;}
+        if(line.Hotspot){
+          IEnumerable<IPAddress> dhcpServers=new IPAddress[0];
+          try{dhcpServers=p.DhcpServerAddresses.Cast<IPAddress>().ToArray();}
+          catch(NetworkInformationException){}
+          info.HotspotAddresses=NetworkDiscovery.Candidates(v4.Index,local,routes,gateways,dhcpServers);
+          if(info.HotspotAddresses.Count==0){info.Reason="等待同网段的热点地址";return info;}
+        }
         info.Reason="";
       }catch{info.Reason="无法读取网卡地址";}
       return info;
-    }
-    static bool IsPrivate(IPAddress address){
-      if(address==null)return false;
-      var ip=address.GetAddressBytes();
-      return ip[0]==10 || (ip[0]==172&&ip[1]>=16&&ip[1]<=31)||(ip[0]==192&&ip[1]==168);
-    }
-    static bool SameNetwork(IPAddress a,IPAddress b,IPAddress mask){
-      if(mask==null)return false;
-      byte[] x=a.GetAddressBytes(),y=b.GetAddressBytes(),m=mask.GetAddressBytes();
-      for(int i=0;i<4;i++) if((x[i]&m[i])!=(y[i]&m[i])) return false;
-      return true;
     }
     static Dictionary<int,string> Profiles(){
       var result=new Dictionary<int,string>();
@@ -308,99 +301,27 @@ namespace SplitWifi {
     public static Links Read(Prefs prefs){
       var all=NetworkInterface.GetAllNetworkInterfaces().Where(IsAccessAdapter).ToArray();
       var links=new Links();
-      var profiles=Profiles();
-      var defaults=DefaultRoutes();
+      var wifi=NetworkDiscovery.ReadActiveWifi();
+      var adapters=prefs.Lines.ToDictionary(l=>l.Id,l=>AdapterFor(l,all));
+      bool needsProfiles=prefs.Lines.Any(line=>{
+        NetworkInterface adapter=adapters[line.Id];
+        if(line.Profile==""||adapter==null||adapter.OperationalStatus!=OperationalStatus.Up)return false;
+        ActiveWifi active=Wifi(adapter,wifi);
+        return active==null || !active.Matches(line.Profile,"");
+      });
+      var profiles=needsProfiles?Profiles():new Dictionary<int,string>();
+      var defaults=NetworkDiscovery.ReadDefaultRoutes();
       foreach(Line line in prefs.Lines){
-        var nic=ReadOne(line,all,profiles,defaults);
+        var nic=ReadOne(line,adapters[line.Id],profiles,wifi,defaults);
+        if(line.Hotspot&&(nic.Reason=="未连接"||nic.Reason=="找不到网卡"||nic.Reason=="网络名称不匹配")){
+          var other=all.FirstOrDefault(a=>a.Name!=nic.Alias && a.OperationalStatus==OperationalStatus.Up &&
+            Wifi(a,wifi)!=null && Wifi(a,wifi).Matches(line.Profile,""));
+          if(other!=null)nic.Reason="热点连在 "+other.Name;
+        }
         links.All.Add(line.Id,new Link{Nic=nic,Ready=!line.Hotspot&&nic.Reason=="",Message=nic.Reason==""?(line.Hotspot?"等待验证代理":"已连接"):nic.Reason});
       }
       return links;
     }
-    // Use the hotspot's own source address. No proxy settings, credentials or certificate exceptions are inherited.
-    public static TcpClient ConnectProxy(string local,string gateway,int port,string domain,int interfaceIndex=0) {
-      TcpClient c=new TcpClient(new IPEndPoint(IPAddress.Parse(local),0));
-      try {
-        if(interfaceIndex>0)c.Client.SetSocketOption(SocketOptionLevel.IP,(SocketOptionName)31,IPAddress.HostToNetworkOrder(interfaceIndex));
-        c.ReceiveTimeout=4000;c.SendTimeout=4000;
-        var wait=c.BeginConnect(IPAddress.Parse(gateway),port,null,null);
-        using(var signal=wait.AsyncWaitHandle){if(!signal.WaitOne(3200))throw new TimeoutException("连接代理超时");}
-        c.EndConnect(wait);
-        Stream st=c.GetStream();
-        byte[] q=Encoding.ASCII.GetBytes("CONNECT "+domain+":443 HTTP/1.1\r\nHost: "+domain+":443\r\n\r\n");
-        st.Write(q,0,q.Length);
-        string h=Headers(st);
-        if(!h.StartsWith("HTTP/1.")||h.Split(' ').ElementAtOrDefault(1)!="200")throw new IOException("代理未接受 HTTPS 连接");
-        return c;
-      } catch {c.Close();throw;}
-    }
-    static string Headers(Stream st) {
-      int state=0;var b=new StringBuilder();var sw=Stopwatch.StartNew();
-      while(b.Length<16384&&sw.ElapsedMilliseconds<5500) {
-        int v=st.ReadByte();if(v<0)break;b.Append((char)v);
-        state=(v=="\r\n\r\n"[state])?state+1:(v==13?1:0);
-        if(state==4)return b.ToString();
-      }
-      throw new IOException("响应不完整");
-    }
-    public static bool Probe(string local,string gateway,int port,int interfaceIndex=0) {
-      const string host="www.gstatic.com";
-      using(var c=ConnectProxy(local,gateway,port,host,interfaceIndex))using(var ssl=new SslStream(c.GetStream(),false)){
-        ssl.ReadTimeout=4000;ssl.WriteTimeout=4000;
-        ssl.AuthenticateAsClient(host,null,SslProtocols.Tls12,false);
-        byte[] req=Encoding.ASCII.GetBytes("HEAD /generate_204 HTTP/1.1\r\nHost: "+host+"\r\nConnection: close\r\n\r\n");
-        ssl.Write(req,0,req.Length);
-        return Headers(ssl).Split(' ').ElementAtOrDefault(1)=="204";
-      }
-    }
-  }
-  public sealed class LinkMonitor {
-    sealed class ProbeState {
-      public string Key="";
-      public DateTime Next;
-      public bool OK;
-      public int Failures;
-    }
-    readonly Dictionary<string,ProbeState> cache=new Dictionary<string,ProbeState>();
-    public Links Check(Prefs prefs,bool force) {
-      var before=Net.Read(prefs);
-      var due=new List<Line>();
-      var hot=prefs.Lines.Where(l=>l.Hotspot).ToList();
-      foreach(var line in hot){
-        Link link=before.For(line);
-        if(link.Nic.Reason!=""){cache.Remove(line.Id);continue;}
-        ProbeState state;
-        string key=link.Nic.Key+"|"+line.Port;
-        if(!cache.TryGetValue(line.Id,out state)||state.Key!=key){
-          state=new ProbeState{Key=key};cache[line.Id]=state;
-        }
-        if(force||DateTime.UtcNow>=state.Next)due.Add(line);
-      }
-      Links current=before;
-      if(due.Count!=0){
-        var results=new bool[due.Count];
-        Parallel.For(0,due.Count,i=>{
-          var line=due[i];var nic=before.For(line).Nic;
-          try{results[i]=Net.Probe(nic.IP,nic.Gateway,line.Port,nic.Index);}catch{}
-        });
-        current=Net.Read(prefs);
-        for(int i=0;i<due.Count;i++){
-          var line=due[i];var now=current.For(line);var state=cache[line.Id];
-          if(now.Nic.Key+"|"+line.Port!=state.Key||now.Nic.Reason!=""){
-            cache.Remove(line.Id);continue;
-          }
-          if(results[i]){state.OK=true;state.Failures=0;}
-          else if(++state.Failures>=2||force)state.OK=false;
-          state.Next=DateTime.UtcNow.AddSeconds(results[i]?90:6);
-        }
-      }
-      foreach(var line in hot){
-        var link=current.For(line);ProbeState state;
-        if(link.Nic.Reason!=""||!cache.TryGetValue(line.Id,out state)||state.Key!=link.Nic.Key+"|"+line.Port)continue;
-        link.Ready=state.OK;
-        link.Message=state.OK?(state.Failures==0?"代理可用":"代理复检中"):"代理未通过检测";
-      }
-      foreach(var id in cache.Keys.Where(k=>hot.All(l=>l.Id!=k)).ToArray())cache.Remove(id);
-      return current;
-    }
+
   }
 }

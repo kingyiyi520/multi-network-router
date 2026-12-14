@@ -41,6 +41,75 @@ static class Regression {
       "preserve preferred outlet and offline choice during migration");
   }
 
+  static IPAddress Ip(string address){return IPAddress.Parse(address);}
+  static void HotspotDiscovery() {
+    var addresses=new List<LocalIpv4>{new LocalIpv4(Ip("192.168.43.20"),Ip("255.255.255.0"))};
+    var routes=new[]{
+      new DefaultRoute(Ip("172.20.0.1"),4,0),
+      new DefaultRoute(Ip("192.168.43.2"),17,25),
+      new DefaultRoute(Ip("192.168.43.1"),17,5)
+    };
+    var noGatewayProperty=NetworkDiscovery.Candidates(17,addresses,routes,new IPAddress[0],
+      new[]{Ip("192.168.43.1"),Ip("192.168.43.20"),Ip("192.168.43.254"),Ip("192.168.44.1"),Ip("8.8.8.8")});
+    Check(noGatewayProperty.Select(x=>x.Address).SequenceEqual(new[]{"192.168.43.1","192.168.43.2","192.168.43.254"}),
+      "only same-adapter and same-subnet hotspot candidates, in route and DHCP order");
+    Check(noGatewayProperty.All(x=>x.LocalAddress=="192.168.43.20"),"each candidate has a deterministic bound source IPv4 address");
+    var dhcpOnly=NetworkDiscovery.Candidates(17,addresses,new DefaultRoute[0],new IPAddress[0],new[]{Ip("192.168.43.254")});
+    Check(dhcpOnly.Count==1 && dhcpOnly[0].Source=="DHCP 服务器","DHCP candidate available while Windows default routes are missing");
+    var wifi=new ActiveWifi("Example hotspot","Example wireless profile");
+    Check(wifi.Matches("Example hotspot","Example hotspot 2") && wifi.Matches("Example hotspot 2","Example hotspot 2"),
+      "active SSID recognized even when Windows adds a profile suffix");
+    Check(!new ActiveWifi("Other WiFi","Other profile").Matches("Example hotspot","Example hotspot"),"active WiFi overrules a stale profile name");
+  }
+
+  static Links HotspotSnapshot(Line phone,string address,string gateway) {
+    var nic=new Nic{Alias="Wi-Fi 2",Profile="Example hotspot",IP="192.168.43.20",Gateway=gateway,Index=17,Reason=""};
+    nic.HotspotAddresses.Add(new HotspotAddress(address,nic.IP,"DHCP 服务器"));
+    var links=new Links();
+    links.All[phone.Id]=new Link{Nic=nic,Message="等待验证代理"};
+    return links;
+  }
+
+  static void HotspotReconnect() {
+    var phone=new Line{Label="Example phone",Alias="Wi-Fi 2",Hotspot=true,Profile="Example hotspot"};
+    var prefs=new Prefs();
+    prefs.Lines.Add(phone);
+    var events=new List<string>();
+    var timestamp=new DateTime(2026,1,1,0,0,0,DateTimeKind.Utc);
+    string gateway="192.168.43.1", address="192.168.43.254";
+    bool changeDuringProbe=false,fail=false;
+    int attempts=0;
+    var monitor=new LinkMonitor(_=>HotspotSnapshot(phone,address,gateway),(line,nic,verified)=>{
+      attempts++;
+      var candidate=nic.HotspotAddresses[0];
+      if(changeDuringProbe){
+        changeDuringProbe=false;
+        gateway="192.168.43.5";
+        address="192.168.43.4";
+      }
+      return fail?new ProbeResult(null,"TCP 连接失败"):new ProbeResult(candidate,"HTTPS 204");
+    },()=>timestamp,(warning,category,message)=>events.Add(message));
+    var first=monitor.Check(prefs,false);
+    Check(first.Ready(phone) && first.For(phone).VerifiedProxy.Address==address, "verify DHCP endpoint independent of the default gateway");
+    var config=Config.Generate(prefs,first,56000,56001,"",null,new Dictionary<string,int>(),"",false);
+    Check(config.Text.Contains("\"server\":\"192.168.43.254\"")&&!config.Text.Contains("\"server\":\"192.168.43.1\""),
+      "Mihomo uses the verified proxy address");
+    int logCount=events.Count;
+    monitor.Check(prefs,false);
+    Check(attempts==1 && events.Count==logCount,"stable network is cached and does not flood the logs");
+    timestamp=timestamp.AddSeconds(3);
+    Check(monitor.Check(prefs,false,true).Ready(phone) && attempts==2,"network event rechecks a hotspot even with the same address");
+    changeDuringProbe=true;
+    Check(!monitor.Check(prefs,true).Ready(phone),"reject stale probe when Windows changes the gateway during verification");
+    var next=monitor.Check(prefs,false);
+    Check(next.Ready(phone) && next.For(phone).VerifiedProxy.Address=="192.168.43.4" && next.Key!=first.Key,
+      "retry immediately on a fresh address and update the route fingerprint");
+    fail=true;
+    Check(monitor.Check(prefs,true).Ready(phone),"one transient error does not drop a verified gateway");
+    Check(!monitor.Check(prefs,true).Ready(phone) && events.Any(x=>x.Contains("代理未通过")),
+      "repeated proxy failures make the line unavailable and reach diagnostics");
+  }
+
   static readonly byte[] Good=Encoding.ASCII.GetBytes("HTTP/1.1 200 Connection Established\r\n\r\n");
   static readonly byte[] Data=new byte[128*1024];
   static void Write(NetworkStream s,byte[] data){s.Write(data,0,data.Length);}
@@ -106,7 +175,7 @@ static class Regression {
     }
   }
   static int Main(){
-    try{Routes();Budget(false,false);Budget(true,true);return 0;}
+    try{Routes();HotspotDiscovery();HotspotReconnect();Budget(false,false);Budget(true,true);return 0;}
     catch(Exception e){Console.Error.WriteLine(e);return 1;}
   }
 }

@@ -46,9 +46,9 @@ namespace SplitWifi {
       foreach(string ip in LocalRanges)rules.Add("IP-CIDR,"+ip+",DIRECT,no-resolve");
 
       foreach(var line in prefs.Lines.Where(links.Ready)){
-        string name=Name(line);var nic=links.For(line).Nic;
+        string name=Name(line);var link=links.For(line);var nic=link.Nic;
         var node=new Dictionary{{"name",name},{"type",line.Hotspot?"http":"direct"},{"interface-name",nic.Alias}};
-        if(line.Hotspot){node["server"]=nic.Gateway;node["port"]=line.Port;}else node["udp"]=true;
+        if(line.Hotspot){node["server"]=link.VerifiedProxy.Address;node["port"]=line.Port;}else node["udp"]=true;
         nodes.Add(node);answer.Targets[name]=line;
       }
       var cappedLines=new HashSet<string>(StringComparer.Ordinal);
